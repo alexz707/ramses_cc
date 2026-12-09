@@ -35,6 +35,7 @@ issue) and ``docs/source/usage.md``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from typing import Any, Final
 
 from homeassistant.components.climate.const import (
@@ -43,7 +44,9 @@ from homeassistant.components.climate.const import (
     FAN_MEDIUM,
     FAN_OFF,
 )
+from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 
 from ramses_rf import (
     SZ_DATA_TYPE,
@@ -55,6 +58,7 @@ from ramses_rf import (
 )
 from ramses_tx.const import Priority
 
+from .const import DOMAIN
 from .helpers import (
     configured_hvac_strategy,
     device_gateway,
@@ -445,7 +449,11 @@ _RF_DECODED_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
-def meltem_hides_key(key: str | None, rf_decodes: bool = False) -> bool:
+def meltem_hides_key(
+    key: str | None,
+    rf_decodes: bool = False,
+    param_ids: Collection[str] = (),
+) -> bool:
     """Return True if an entity with this key is hidden on Meltem units.
 
     :param key: The entity description key.
@@ -453,13 +461,75 @@ def meltem_hides_key(key: str | None, rf_decodes: bool = False) -> bool:
     :param rf_decodes: True if ramses_rf decodes the unit with its Meltem
         strategy (see :func:`rf_decodes_meltem`).
     :type rf_decodes: bool
+    :param param_ids: With ``rf_decodes``: the IDs of the unit's own 2411
+        parameter set (see :func:`meltem_param_schema`).
+    :type param_ids: Collection[str]
     :returns: True for the keys in MELTEM_HIDDEN_KEYS and all 2411
         parameter entities; with ``rf_decodes``, only for the keys that
-        still have no value.
+        still have no value and for parameters outside the unit's set.
     :rtype: bool
     """
     if not key:
         return False
+    if key.startswith(_PARAM_KEY_PREFIX):
+        if not rf_decodes:
+            return True
+        # e.g. Orcon IDs left over from before: not in the Meltem set
+        param_id = key.removeprefix(_PARAM_KEY_PREFIX).upper()
+        return param_id not in {p.upper() for p in param_ids}
     if rf_decodes:
         return key in MELTEM_HIDDEN_KEYS and key not in _RF_DECODED_KEYS
-    return key in MELTEM_HIDDEN_KEYS or key.startswith(_PARAM_KEY_PREFIX)
+    return key in MELTEM_HIDDEN_KEYS
+
+
+#: Entity registry option: hidden by ramses_cc because a Meltem unit has no
+#: value for it (an entity the user unhides afterwards stays visible)
+OPT_MELTEM_HIDDEN: Final = "meltem_hidden"
+
+
+def hide_params_outside_meltem_set(hass: HomeAssistant, device: Any) -> int:
+    """Hide registry entries of 2411 parameters a Meltem unit doesn't have.
+
+    With ramses_rf's Meltem strategy, a Meltem unit's parameter entities
+    come from the Meltem set.  Entities created earlier from the generic
+    set (Orcon IDs) stay in the entity registry; they aren't created any
+    more, so the per-entity hide check never runs for them.  This hides
+    them directly in the registry, once (marker), like the per-entity
+    check does.
+
+    :param hass: The Home Assistant instance.
+    :type hass: HomeAssistant
+    :param device: The ramses_rf device (e.g. an ``HvacVentilator``).
+    :type device: Any
+    :returns: The number of entities hidden.
+    :rtype: int
+    """
+    if not is_meltem(device) or not (params := meltem_param_schema(device)):
+        return 0
+    param_ids = {param_id.upper() for param_id in params}
+    prefix = f"{device.id}-param_"
+    ent_reg = er.async_get(hass)
+    hidden = 0
+    for entry in list(ent_reg.entities.values()):
+        if entry.platform != DOMAIN or not entry.unique_id.startswith(prefix):
+            continue
+        if entry.unique_id.removeprefix(prefix).upper() in param_ids:
+            continue
+        options = dict(entry.options.get(DOMAIN, {}))
+        if options.get(OPT_MELTEM_HIDDEN):
+            continue  # done before; respect the user's choice since then
+        if entry.hidden_by is None:
+            ent_reg.async_update_entity(
+                entry.entity_id, hidden_by=er.RegistryEntryHider.INTEGRATION
+            )
+            hidden += 1
+        ent_reg.async_update_entity_options(
+            entry.entity_id, DOMAIN, options | {OPT_MELTEM_HIDDEN: True}
+        )
+    if hidden:
+        _LOGGER.debug(
+            "Hid %s parameter entities of %s outside the Meltem set",
+            hidden,
+            device.id,
+        )
+    return hidden

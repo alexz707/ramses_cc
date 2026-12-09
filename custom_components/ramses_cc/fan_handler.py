@@ -27,7 +27,11 @@ from .const import (
     SZ_TR_BOUND,
 )
 from .helpers import device_slug
-from .meltem import is_meltem, rf_decodes_meltem
+from .meltem import (
+    hide_params_outside_meltem_set,
+    is_meltem,
+    rf_decodes_meltem,
+)
 
 if TYPE_CHECKING:
     from .coordinator import RamsesCoordinator
@@ -202,6 +206,8 @@ class RamsesFanHandler:
             SIGNAL_NEW_DEVICES.format(Platform.NUMBER),
             [device],
         )
+        # Meltem: hide leftover entities of generic (Orcon) parameter IDs
+        hide_params_outside_meltem_set(self.hass, device)
 
     async def setup_fan_bound_devices(self, device: Device) -> None:
         """Set up bound devices for a FAN device.

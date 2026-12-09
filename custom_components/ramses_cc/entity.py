@@ -24,7 +24,13 @@ from .helpers import (
     reset_async_attr_cooldown,
     resolve_async_attr,
 )
-from .meltem import is_meltem, meltem_hides_key, rf_decodes_meltem
+from .meltem import (
+    OPT_MELTEM_HIDDEN,
+    is_meltem,
+    meltem_hides_key,
+    meltem_param_schema,
+    rf_decodes_meltem,
+)
 
 if TYPE_CHECKING:
     from homeassistant.helpers.device_registry import ChildDeviceInfo
@@ -32,9 +38,6 @@ if TYPE_CHECKING:
     from .coordinator import RamsesCoordinator
 
 _LOGGER = logging.getLogger(__name__)
-
-#: Entity registry option: hidden once because a Meltem unit never fills it
-_OPT_MELTEM_HIDDEN = "meltem_hidden"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -256,8 +259,14 @@ class RamsesEntity(CoordinatorEntity):
 
     def _is_unused_meltem_entity(self) -> bool:
         """Return True if this entity has no data on a Meltem unit."""
-        return is_meltem(self._device) and meltem_hides_key(
-            self._description_key(), rf_decodes_meltem(self._device)
+        return is_meltem(self._device) and self._meltem_hides()
+
+    def _meltem_hides(self) -> bool:
+        """Return True if this entity is hidden on this (Meltem) unit."""
+        return meltem_hides_key(
+            self._description_key(),
+            rf_decodes_meltem(self._device),
+            meltem_param_schema(self._device) or (),
         )
 
     def _description_key(self) -> str | None:
@@ -293,10 +302,8 @@ class RamsesEntity(CoordinatorEntity):
             return
         options = dict(entry.options.get(DOMAIN, {}))
 
-        if not meltem_hides_key(
-            self._description_key(), rf_decodes_meltem(self._device)
-        ):
-            if not options.get(_OPT_MELTEM_HIDDEN):
+        if not self._meltem_hides():
+            if not options.get(OPT_MELTEM_HIDDEN):
                 return
             if entry.hidden_by == er.RegistryEntryHider.INTEGRATION:
                 _LOGGER.debug(
@@ -304,13 +311,13 @@ class RamsesEntity(CoordinatorEntity):
                     self.entity_id,
                 )
                 ent_reg.async_update_entity(self.entity_id, hidden_by=None)
-            options.pop(_OPT_MELTEM_HIDDEN)
+            options.pop(OPT_MELTEM_HIDDEN)
             ent_reg.async_update_entity_options(
                 self.entity_id, DOMAIN, options
             )
             return
 
-        if options.get(_OPT_MELTEM_HIDDEN):
+        if options.get(OPT_MELTEM_HIDDEN):
             return  # done before; respect the user's choice since then
         if entry.hidden_by is None:
             _LOGGER.debug(
@@ -320,5 +327,5 @@ class RamsesEntity(CoordinatorEntity):
                 self.entity_id, hidden_by=er.RegistryEntryHider.INTEGRATION
             )
         ent_reg.async_update_entity_options(
-            self.entity_id, DOMAIN, options | {_OPT_MELTEM_HIDDEN: True}
+            self.entity_id, DOMAIN, options | {OPT_MELTEM_HIDDEN: True}
         )

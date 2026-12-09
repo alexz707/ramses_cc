@@ -29,6 +29,7 @@ from custom_components.ramses_cc.meltem import (
     airflow_code,
     airflow_payload,
     fan_speed_airflow,
+    hide_params_outside_meltem_set,
     is_meltem,
     meltem_fan_mode,
     meltem_hides_key,
@@ -764,6 +765,9 @@ def test_meltem_param_schema_from_rf_strategy() -> None:
         ("fan_rate", False),  # airflow
         ("filter_remaining", False),  # filter days from 10D0
         ("param_0D", False),  # Meltem set with correct names
+        ("param_0d", False),  # key case doesn't matter
+        ("param_CF", True),  # Orcon ID left over, not in the Meltem set
+        ("param_3E", True),
         ("fan_info", True),  # still Orcon labels
         ("indoor_humidity", True),
         ("has_fault", True),
@@ -771,7 +775,27 @@ def test_meltem_param_schema_from_rf_strategy() -> None:
 )
 def test_meltem_hides_key_with_rf_decoding(key: str, hidden: bool) -> None:
     # Arrange / Act / Assert
-    assert meltem_hides_key(key, rf_decodes=True) is hidden
+    assert (
+        meltem_hides_key(key, rf_decodes=True, param_ids={"0D", "54"})
+        is hidden
+    )
+
+
+def test_orcon_param_rehidden_after_wrong_unhide() -> None:
+    # Arrange: unhidden (marker removed) by the first rf-decoding version
+    entity, registry = _meltem_entity("param_CF")
+    entity._device = _rf_meltem_device()
+
+    # Act
+    _hide(entity, registry)
+
+    # Assert: hidden again, with the marker
+    registry.async_update_entity.assert_called_once_with(
+        entity.entity_id, hidden_by=er.RegistryEntryHider.INTEGRATION
+    )
+    registry.async_update_entity_options.assert_called_once_with(
+        entity.entity_id, "ramses_cc", {"meltem_hidden": True}
+    )
 
 
 def test_entity_hidden_before_is_unhidden_with_rf_decoding() -> None:
@@ -897,3 +921,71 @@ def test_climate_fan_mode_ignores_rf_mode_without_meltem_strategy() -> None:
 
     # Act / Assert
     assert hvac.fan_mode == "speed 3"
+
+
+def _registry_with(*entries: MagicMock) -> MagicMock:
+    registry = MagicMock()
+    registry.entities = {e.entity_id: e for e in entries}
+    return registry
+
+
+def _reg_entry(
+    unique_id: str,
+    hidden_by: Any = None,
+    options: dict[str, Any] | None = None,
+) -> MagicMock:
+    entry = MagicMock()
+    entry.platform = "ramses_cc"
+    entry.unique_id = unique_id
+    entry.entity_id = f"number.{unique_id.replace(':', '_').replace('-', '_')}"
+    entry.hidden_by = hidden_by
+    entry.options = options or {}
+    return entry
+
+
+def test_hide_params_outside_meltem_set() -> None:
+    # Arrange: a leftover Orcon param, a Meltem param, a user-unhidden one
+    orcon = _reg_entry(f"{FAN_ID}-param_CF", options={"ramses_cc": {}})
+    meltem = _reg_entry(f"{FAN_ID}-param_0D")
+    user = _reg_entry(
+        f"{FAN_ID}-param_3E", options={"ramses_cc": {"meltem_hidden": True}}
+    )
+    other_fan = _reg_entry("32:999999-param_CF")
+    registry = _registry_with(orcon, meltem, user, other_fan)
+
+    # Act
+    with patch(
+        "custom_components.ramses_cc.meltem.er.async_get",
+        return_value=registry,
+    ):
+        hidden = hide_params_outside_meltem_set(
+            MagicMock(), _rf_meltem_device()
+        )
+
+    # Assert: only the leftover Orcon param of this unit
+    assert hidden == 1
+    registry.async_update_entity.assert_called_once_with(
+        orcon.entity_id, hidden_by=er.RegistryEntryHider.INTEGRATION
+    )
+    registry.async_update_entity_options.assert_called_once_with(
+        orcon.entity_id, "ramses_cc", {"meltem_hidden": True}
+    )
+
+
+def test_hide_params_outside_meltem_set_needs_rf_meltem() -> None:
+    # Arrange: Meltem model, but ramses_rf 0.61.x without the strategy
+    device = MagicMock(spec=HvacVentilator)
+    device.id = FAN_ID
+    device.model = "VMD-22RES22"
+    registry = _registry_with(_reg_entry(f"{FAN_ID}-param_CF"))
+
+    # Act
+    with patch(
+        "custom_components.ramses_cc.meltem.er.async_get",
+        return_value=registry,
+    ):
+        hidden = hide_params_outside_meltem_set(MagicMock(), device)
+
+    # Assert: the per-entity rule handles that case
+    assert hidden == 0
+    registry.async_update_entity.assert_not_called()
