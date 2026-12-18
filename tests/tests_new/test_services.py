@@ -11,7 +11,11 @@ import pytest
 from homeassistant.const import CONF_SCAN_INTERVAL
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import (  # type: ignore[import-untyped]
     MockConfigEntry,
@@ -493,6 +497,48 @@ async def test_bind_device_success(
     )
 
 
+async def test_bind_device_applies_fan_binding(
+    mock_coordinator: RamsesCoordinator,
+) -> None:
+    """Binding a FAN's faked REM re-applies the FAN's binding."""
+    mock_device = MagicMock(spec=Fakeable)
+    mock_device.id = "37:000001"
+    mock_device.initiate_binding_process_with = AsyncMock(return_value=None)
+    mock_client = cast(Any, mock_coordinator.client)
+    mock_client.device_registry.fake_device = AsyncMock(
+        return_value=mock_device
+    )
+    fan = MagicMock(spec=HvacVentilator)
+    fan.id = "32:157747"
+    fan_handler = mock_coordinator.fan_handler
+    fan_handler._fan_bound_to_remote["37:000001"] = "32:157747"
+
+    call = MagicMock()
+    call.data = {
+        "device_id": "37:000001",
+        "offer": {"22F1": "00"},
+        "confirm": {},
+        "device_info": None,
+    }
+
+    with (
+        patch.object(mock_coordinator, "async_request_refresh"),
+        patch.object(mock_coordinator, "get_device", return_value=fan),
+        patch.object(
+            fan_handler, "setup_fan_bound_devices", new=AsyncMock()
+        ) as setup_bound,
+        patch.object(fan_handler, "create_button_entities") as create_buttons,
+    ):
+        await mock_coordinator.async_bind_device(call)
+        async_fire_time_changed(
+            mock_coordinator.hass, dt_util.utcnow() + td(seconds=10)
+        )
+        await mock_coordinator.hass.async_block_till_done()
+
+    setup_bound.assert_awaited_once_with(fan)
+    create_buttons.assert_called_once_with(fan)
+
+
 async def test_bind_device_preserves_indexed_duplicate_offers(
     mock_coordinator: RamsesCoordinator,
 ) -> None:
@@ -663,6 +709,7 @@ async def test_resolve_device_id_native_area_target(
 ) -> None:
     """Test resolving a device ID from a native HA area target."""
     # Create a device in an area
+    area_reg = ar.async_get(hass)
     dev_reg = dr.async_get(hass)
     config_entry = MockConfigEntry(domain=DOMAIN, entry_id="test_config")
     config_entry.add_to_hass(hass)
@@ -671,6 +718,7 @@ async def test_resolve_device_id_native_area_target(
         config_entry_id=config_entry.entry_id,
         identifiers={(DOMAIN, "01:555555")},
     )
+    area_reg.async_get_or_create("test_area")  # must exist in ar to connect
     dev_reg.async_update_device(device.id, area_id="test_area")
 
     data = {"area_id": ["test_area"]}
@@ -1467,10 +1515,10 @@ async def test_target_to_device_id_lists(
     mock_coordinator: RamsesCoordinator, hass: HomeAssistant
 ) -> None:
     """Test _target_to_device_id with lists of entity_ids and area_ids."""
-    # Setup registry
-    dr.async_get(hass)
-    ent_reg = er.async_get(hass)
+    # Setup registries
+    area_reg = ar.async_get(hass)
     dev_reg = dr.async_get(hass)
+    ent_reg = er.async_get(hass)
 
     config_entry = MockConfigEntry(domain=DOMAIN, entry_id="test")
     config_entry.add_to_hass(hass)
@@ -1479,6 +1527,7 @@ async def test_target_to_device_id_lists(
     dev1 = dev_reg.async_get_or_create(
         config_entry_id="test", identifiers={(DOMAIN, "01:111111")}
     )
+    area_reg.async_get_or_create("area1")  # must exist in ar to connect
     dev_reg.async_update_device(dev1.id, area_id="area1")
 
     # Create device 2 with entity
@@ -4200,6 +4249,63 @@ async def test_add_faked_rem_no_alias(
     mock_coordinator.discovery_manager.add_faked_rem.assert_called_once_with(
         "37:000001", bound_to="32:157747", alias=None
     )
+
+
+async def test_add_faked_rem_applies_fan_binding(
+    mock_coordinator: RamsesCoordinator,
+) -> None:
+    """A new faked REM is bound to its FAN at once, without a reload."""
+    handler = make_service_handler_with_discovery(mock_coordinator)
+    call = MagicMock()
+    call.data = {"device_id": "37:000001", "bound_to": "32:157747"}
+    mock_coordinator.discovery_manager.add_faked_rem.return_value = (
+        make_mock_discovery_entry("37:000001", schema_entry=None)
+    )
+    handler.async_discover_known_devices = AsyncMock()
+
+    fan = MagicMock(spec=HvacVentilator)
+    fan.id = "32:157747"
+    fan_handler = mock_coordinator.fan_handler
+    with (
+        patch.object(
+            mock_coordinator, "get_device", return_value=fan
+        ) as get_device,
+        patch.object(
+            fan_handler, "setup_fan_bound_devices", new=AsyncMock()
+        ) as setup_bound,
+        patch.object(fan_handler, "create_button_entities") as create_buttons,
+    ):
+        await handler.async_add_faked_rem(call)
+
+    get_device.assert_called_once_with("32:157747")
+    setup_bound.assert_awaited_once_with(fan)
+    create_buttons.assert_called_once_with(fan)
+
+
+async def test_add_faked_rem_bound_to_unknown_fan(
+    mock_coordinator: RamsesCoordinator,
+) -> None:
+    """Nothing to apply when the FAN isn't known (yet)."""
+    handler = make_service_handler_with_discovery(mock_coordinator)
+    call = MagicMock()
+    call.data = {"device_id": "37:000001", "bound_to": "32:157747"}
+    mock_coordinator.discovery_manager.add_faked_rem.return_value = (
+        make_mock_discovery_entry("37:000001", schema_entry=None)
+    )
+    handler.async_discover_known_devices = AsyncMock()
+
+    fan_handler = mock_coordinator.fan_handler
+    with (
+        patch.object(mock_coordinator, "get_device", return_value=None),
+        patch.object(
+            fan_handler, "setup_fan_bound_devices", new=AsyncMock()
+        ) as setup_bound,
+        patch.object(fan_handler, "create_button_entities") as create_buttons,
+    ):
+        await handler.async_add_faked_rem(call)
+
+    setup_bound.assert_not_awaited()
+    create_buttons.assert_not_called()
 
 
 # ───────────────────────────────────────────────────────────────────────
